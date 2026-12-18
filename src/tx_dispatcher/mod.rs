@@ -231,6 +231,21 @@ impl TxDispatcher {
         self
     }
 
+    /// 注册 subscriber，但不打注册日志。
+    ///
+    /// 给买入/卖出会话这类每笔交易都会注册一次的热路径用：注册本身要 clone
+    /// 整个 subscriber 表，再打一行 info 会额外占用截单前的微秒级预算。
+    pub fn register_quiet(&self, sub: Arc<dyn TxSubscriber>) -> &Self {
+        let id = SUBSCRIBER_ID_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let accept_failed = sub.accept_failed();
+        let entry = SubscriberEntry { sub, accept_failed };
+        let old = self.inner.subscribers.load();
+        let mut new = (**old).clone();
+        new.insert(id, entry);
+        self.inner.subscribers.store(Arc::new(new));
+        self
+    }
+
     /// 注册 subscriber 并返回句柄（推荐使用）
     ///
     /// 返回的 `SubscriberHandle` 会在 drop 时自动取消注册
