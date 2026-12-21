@@ -7,21 +7,20 @@
 pub mod account_sub;
 
 use grpc_client::TransactionFormat;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use futures::{SinkExt, StreamExt};
 
 use grpc_client::YellowstoneGrpc;
-use whirlwind::ShardMap;
-use std::time::Instant;
-use solana_sdk::signature::Signature;
+use hashbrown::HashMap;
 use log::{error, info, warn};
 use solana_sdk::pubkey::Pubkey;
-use hashbrown::HashMap;
+use solana_sdk::signature::Signature;
+use std::time::Instant;
+use whirlwind::ShardMap;
 use yellowstone_grpc_proto::geyser::{
-    CommitmentLevel, SubscribeRequest, SubscribeRequestFilterTransactions, SubscribeRequestPing,
-    subscribe_update::UpdateOneof,
+    CommitmentLevel, SubscribeRequest, SubscribeRequestFilterTransactions, SubscribeRequestPing, subscribe_update::UpdateOneof,
 };
 
 use crate::tx_subscriber::{SubscriberEntry, TxSubscriber};
@@ -74,15 +73,12 @@ impl Drop for SubscriberHandle {
 
 impl std::fmt::Debug for SubscriberHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SubscriberHandle")
-            .field("id", &self.id)
-            .finish()
+        f.debug_struct("SubscriberHandle").field("id", &self.id).finish()
     }
 }
 
 /// 交易到达时间记录（最多保留 10 slot）
-static ARRIVAL_TIMES: std::sync::LazyLock<ShardMap<Signature, Instant>> =
-    std::sync::LazyLock::new(|| ShardMap::with_shards(16));
+static ARRIVAL_TIMES: std::sync::LazyLock<ShardMap<Signature, Instant>> = std::sync::LazyLock::new(|| ShardMap::with_shards(16));
 static MAX_ARRIVAL_SLOT: AtomicU64 = AtomicU64::new(0);
 
 /// 查询 sig 的 dispatcher 到达时间。
@@ -129,6 +125,11 @@ struct TxDispatcherInner {
     ///
     /// 所以 gRPC 循环改成**电平触发**：定时比对代际计数，不等就重发。
     account_change_gen: AtomicU64,
+    /// gRPC 流是否已经成功订阅并在收包。断流时必须为 false，
+    /// 供依赖「全链交易流完整性」的消费者（如资金模板证据）判断来源是否就绪。
+    stream_connected: AtomicBool,
+    /// 成功建立 gRPC 订阅的次数。变化即表示发生过断流/重连。
+    stream_generation: AtomicU64,
     /// 已经主动拉过初值的账户（每个地址只拉一次）。
     primed: std::sync::Mutex<hashbrown::HashSet<Pubkey>>,
     /// 限制初值拉取的并发度，避免一次订阅几百个账户时把 RPC 打爆。
@@ -152,6 +153,8 @@ impl Default for TxDispatcher {
                 account_subs: AccountSubs::new(),
                 account_change_notify: tokio::sync::Notify::new(),
                 account_change_gen: AtomicU64::new(0),
+                stream_connected: AtomicBool::new(false),
+                stream_generation: AtomicU64::new(0),
                 primed: std::sync::Mutex::new(hashbrown::HashSet::new()),
                 prime_sem: Arc::new(tokio::sync::Semaphore::new(account_sub::PRIME_CONCURRENCY)),
             }),
@@ -187,13 +190,8 @@ impl TxDispatcher {
     /// ```
     pub fn with_account_filters(&self, accounts: Vec<Pubkey>) -> &Self {
         let account_strings: Vec<String> = accounts.iter().map(|pk| pk.to_string()).collect();
-        self.inner
-            .account_filters
-            .store(Arc::new(Some(account_strings)));
-        info!(
-            "✅ TxDispatcher 账户过滤器已设置，共 {} 个账户",
-            accounts.len()
-        );
+        self.inner.account_filters.store(Arc::new(Some(account_strings)));
+        info!("✅ TxDispatcher 账户过滤器已设置，共 {} 个账户", accounts.len());
         self
     }
 
@@ -293,6 +291,16 @@ impl TxDispatcher {
     /// 获取当前注册的 subscriber 数量
     pub fn subscriber_count(&self) -> usize {
         self.inner.subscribers.load().len()
+    }
+
+    /// 全链 gRPC 交易流当前是否已成功订阅并处于连接状态。
+    pub fn stream_connected(&self) -> bool {
+        self.inner.stream_connected.load(Ordering::SeqCst)
+    }
+
+    /// 成功建立订阅的次数。资金证据消费者用它在断流后 fail-closed。
+    pub fn stream_generation(&self) -> u64 {
+        self.inner.stream_generation.load(Ordering::SeqCst)
     }
 }
 
@@ -427,18 +435,14 @@ impl TxDispatcher {
                 }
             }
 
+            self.inner.stream_connected.store(false, Ordering::SeqCst);
             info!("🔄 准备重新连接...");
             tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
         }
     }
 
     /// 建立一次性 gRPC 订阅并持续处理直到流结束或出错。
-    async fn run_once(
-        &self,
-        url: &str,
-        token: Option<&str>,
-        gzip: bool,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    async fn run_once(&self, url: &str, token: Option<&str>, gzip: bool) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // ── ① 连接 gRPC 节点 ──────────────────────────────────────────────────
         // 建立与 Yellowstone gRPC 的长连接，使用 TLS 加密。
         // 如果节点要求 token 认证（通过 YELLOWSTONE_GRPC_TOKEN 环境变量传入），
@@ -501,11 +505,7 @@ impl TxDispatcher {
             yellowstone_grpc_proto::geyser::SubscribeRequestFilterAccounts,
         > {
             let subs = &inner.account_subs;
-            let addrs: Vec<String> = subs
-                .active_addresses()
-                .iter()
-                .map(|a| a.to_string())
-                .collect();
+            let addrs: Vec<String> = subs.active_addresses().iter().map(|a| a.to_string()).collect();
             if addrs.is_empty() {
                 std::collections::HashMap::new()
             } else {
@@ -527,10 +527,7 @@ impl TxDispatcher {
         // 同时订阅交易流 (transactions) 和账户更新流 (accounts)。
         // commitment = Processed：交易/账户一旦被节点处理就推送，延迟最低。
         let subscribe_request = SubscribeRequest {
-            transactions: std::collections::HashMap::from([(
-                "trade-monitor".to_string(),
-                tx_filter.clone(),
-            )]),
+            transactions: std::collections::HashMap::from([("trade-monitor".to_string(), tx_filter.clone())]),
             accounts: build_account_subs(&self.inner),
             commitment: Some(CommitmentLevel::Processed.into()),
             ..Default::default()
@@ -538,11 +535,9 @@ impl TxDispatcher {
 
         // subscribe_tx：用于后续发送心跳 (pong) 和更新订阅。
         // stream：接收节点推送的交易、账户更新、心跳请求。
-        let (mut subscribe_tx, mut stream) = client
-            .lock()
-            .await
-            .subscribe_with_request(Some(subscribe_request))
-            .await?;
+        let (mut subscribe_tx, mut stream) = client.lock().await.subscribe_with_request(Some(subscribe_request)).await?;
+        self.inner.stream_connected.store(true, Ordering::SeqCst);
+        self.inner.stream_generation.fetch_add(1, Ordering::SeqCst);
 
         info!("✅ gRPC 订阅成功，开始监听交易+账户");
 
