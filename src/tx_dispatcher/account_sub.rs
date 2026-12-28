@@ -77,11 +77,7 @@ pub struct AccountHandle {
 
 impl AccountHandle {
     fn new(id: u64, addr: Pubkey, dispatcher: Weak<TxDispatcherInner>) -> Self {
-        Self {
-            id,
-            addr,
-            dispatcher,
-        }
+        Self { id, addr, dispatcher }
     }
 }
 
@@ -228,11 +224,7 @@ impl AccountSubs {
     }
 
     pub fn get_latest(&self, addr: &Pubkey) -> Option<(Vec<u8>, u64)> {
-        self.states
-            .lock()
-            .unwrap()
-            .get(addr)
-            .and_then(|s| s.latest.clone())
+        self.states.lock().unwrap().get(addr).and_then(|s| s.latest.clone())
     }
 
     /// 最近一次更新的**原生 lamports**；没订阅过 / 还没任何数据时为 `None`。
@@ -242,11 +234,7 @@ impl AccountSubs {
 
     /// 上面那个余额的**来源信息**（采集时刻 / 哪一路 / slot / 交易签名），给查询方打日志用。
     pub fn get_latest_lamports_meta(&self, addr: &Pubkey) -> Option<LamportsMeta> {
-        self.states
-            .lock()
-            .unwrap()
-            .get(addr)
-            .and_then(|s| s.lamports_meta.clone())
+        self.states.lock().unwrap().get(addr).and_then(|s| s.lamports_meta.clone())
     }
 
     /// 只在**缓存为空**时写入并触发回调，返回是否写入。
@@ -282,11 +270,7 @@ impl crate::tx_dispatcher::TxDispatcher {
         {
             let subs = &self.inner.account_subs;
             let mut states = subs.states.lock().unwrap();
-            states
-                .entry(*addr)
-                .or_default()
-                .callbacks
-                .insert(id, Box::new(callback));
+            states.entry(*addr).or_default().callbacks.insert(id, Box::new(callback));
         }
         self.inner.notify_account_change();
         self.inner.prime_account(*addr);
@@ -307,11 +291,7 @@ impl crate::tx_dispatcher::TxDispatcher {
     }
 
     /// 从缓存读取最近一次推送的账户数据。`if_match` 接收 `&[u8]` 返回 `Option<T>`。
-    pub fn get_account<T>(
-        &self,
-        addr: &Pubkey,
-        if_match: impl FnOnce(&[u8]) -> Option<T>,
-    ) -> Option<T> {
+    pub fn get_account<T>(&self, addr: &Pubkey, if_match: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
         let subs = &self.inner.account_subs;
         let (data, _) = subs.get_latest(addr)?;
         if_match(&data)
@@ -502,10 +482,12 @@ mod tests {
             let fired = Arc::clone(&fired);
             let mut states = subs.states.lock().unwrap();
             let st = states.entry(addr).or_default();
-            st.callbacks
-                .insert(1, Box::new(move |_, _, _| {
+            st.callbacks.insert(
+                1,
+                Box::new(move |_, _, _| {
                     fired.fetch_add(1, Ordering::SeqCst);
-                }));
+                }),
+            );
         }
         subs.update_and_fire(&addr, vec![1, 2, 3], 100, 10, None);
         assert_eq!(fired.load(Ordering::SeqCst), 1);

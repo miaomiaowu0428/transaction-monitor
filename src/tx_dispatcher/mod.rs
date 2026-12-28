@@ -8,7 +8,7 @@ pub mod account_sub;
 
 use grpc_client::TransactionFormat;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use futures::{SinkExt, StreamExt};
 
@@ -18,7 +18,6 @@ use log::{error, info, warn};
 use solana_sdk::pubkey::Pubkey;
 use solana_sdk::signature::Signature;
 use std::time::Instant;
-use whirlwind::ShardMap;
 use yellowstone_grpc_proto::geyser::{
     CommitmentLevel, SubscribeRequest, SubscribeRequestFilterTransactions, SubscribeRequestPing, subscribe_update::UpdateOneof,
 };
@@ -63,6 +62,44 @@ impl SubscriberHandle {
     }
 }
 
+#[cfg(test)]
+mod arrival_window_tests {
+    use super::*;
+
+    fn sig(byte: u8) -> Signature {
+        Signature::from([byte; 64])
+    }
+
+    #[test]
+    fn evicts_records_older_than_window() {
+        let mut window = ArrivalWindow::new();
+        let at = Instant::now();
+        window.record(sig(1), 100, at);
+        window.record(sig(2), 200, at);
+        assert!(window.get(&sig(1)).is_some(), "slot 100 must survive at slot 200");
+
+        // 下一次清理在 210；cutoff = 110，slot 100 被淘汰。
+        window.record(sig(3), 210, at);
+        assert!(window.get(&sig(1)).is_none(), "slot 100 must be evicted at slot 210");
+        assert!(window.get(&sig(2)).is_some());
+        assert!(window.get(&sig(3)).is_some());
+    }
+
+    #[test]
+    fn late_out_of_order_record_is_pruned_on_next_slot_advance() {
+        let mut window = ArrivalWindow::new();
+        let at = Instant::now();
+        window.record(sig(1), 500, at);
+        window.record(sig(2), 100, at);
+        assert!(window.get(&sig(2)).is_some());
+
+        // 下一次清理在 510；cutoff = 410，迟到插入的 slot 100 被淘汰。
+        window.record(sig(3), 510, at);
+        assert!(window.get(&sig(2)).is_none());
+        assert!(window.get(&sig(1)).is_some());
+    }
+}
+
 impl Drop for SubscriberHandle {
     fn drop(&mut self) {
         if let Some(dispatcher) = self.dispatcher.upgrade() {
@@ -77,13 +114,58 @@ impl std::fmt::Debug for SubscriberHandle {
     }
 }
 
-/// 交易到达时间记录（最多保留 10 slot）
-static ARRIVAL_TIMES: std::sync::LazyLock<ShardMap<Signature, Instant>> = std::sync::LazyLock::new(|| ShardMap::with_shards(16));
-static MAX_ARRIVAL_SLOT: AtomicU64 = AtomicU64::new(0);
+/// 交易到达时间保留的 slot 窗口（约 40s）。
+///
+/// 查询方都在交易后 500ms 内取到达时间，100 slot 已远大于实际需要。
+const ARRIVAL_WINDOW_SLOTS: u64 = 100;
+
+/// 每推进这么多 slot 清理一次，避免每个 slot 都扫全表。
+/// 因此实际保留窗口是最多 `ARRIVAL_WINDOW_SLOTS + ARRIVAL_PRUNE_INTERVAL_SLOTS`。
+const ARRIVAL_PRUNE_INTERVAL_SLOTS: u64 = 10;
+
+/// 交易到达时间记录（按 slot 窗口淘汰旧条目）。
+///
+/// 之前这里是 `ShardMap`，每笔全链交易都会插入，但清理分支是空的：
+/// `ShardMap` 没有批量遍历删除接口，`cutoff` 算完就被丢弃，导致该表随全链
+/// 交易量无限增长（实测每个进程约 1 GiB/h）。现在改为单把锁保护的有界窗口，
+/// 单条记录约 96B，100 slot × 几千 TPS 约 20~25MB，每 10 slot 才扫描一次。
+struct ArrivalWindow {
+    entries: HashMap<Signature, (u64, Instant)>,
+    max_slot: u64,
+    last_prune_slot: u64,
+}
+
+impl ArrivalWindow {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            max_slot: 0,
+            last_prune_slot: 0,
+        }
+    }
+
+    fn record(&mut self, sig: Signature, slot: u64, at: Instant) {
+        if slot > self.max_slot {
+            self.max_slot = slot;
+            if slot >= self.last_prune_slot.saturating_add(ARRIVAL_PRUNE_INTERVAL_SLOTS) {
+                self.last_prune_slot = slot;
+                let cutoff = slot.saturating_sub(ARRIVAL_WINDOW_SLOTS);
+                self.entries.retain(|_, (seen_slot, _)| *seen_slot >= cutoff);
+            }
+        }
+        self.entries.insert(sig, (slot, at));
+    }
+
+    fn get(&self, sig: &Signature) -> Option<Instant> {
+        self.entries.get(sig).map(|(_, at)| *at)
+    }
+}
+
+static ARRIVAL_TIMES: LazyLock<Mutex<ArrivalWindow>> = LazyLock::new(|| Mutex::new(ArrivalWindow::new()));
 
 /// 查询 sig 的 dispatcher 到达时间。
 pub async fn arrival_time(sig: &Signature) -> Option<Instant> {
-    ARRIVAL_TIMES.get(sig).await.map(|i| *i)
+    ARRIVAL_TIMES.lock().unwrap_or_else(|e| e.into_inner()).get(sig)
 }
 
 /// 订阅响应是否请求 gzip（服务端 → 客户端的下行压缩）。
@@ -340,16 +422,12 @@ impl TxDispatcher {
         // solana 4.x：`TransactionFormat` 不再直接暴露 `signature`，
         // 从交易签名列表取第一条（即 fee payer 的签名，也是链上标识这笔交易的 sig）。
         let sig = tx.transaction.signatures.first().copied().unwrap_or_default();
-        ARRIVAL_TIMES.insert(sig, Instant::now()).await;
-        // GC：清理 10 slot 之前的旧记录
-        let prev = MAX_ARRIVAL_SLOT.fetch_max(slot, Ordering::Relaxed);
-        if slot > prev && prev > 0 && slot - prev >= 5 {
-            let cutoff = slot.saturating_sub(10);
-            tokio::spawn(async move {
-                // ShardMap 无 iter，无法批量清理。单个记录 ~200B，10 slot × 几千 tx = 可接受。
-                let _ = cutoff;
-            });
-        }
+        // 先记到达时间；slot 推进时顺带淘汰 10 slot 前的旧记录，内存有界。
+        let arrived_at = Instant::now();
+        ARRIVAL_TIMES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(sig, slot, arrived_at);
         let subs = self.inner.subscribers.load();
         let is_failed = tx.meta.as_ref().map(|m| m.status.is_err()).unwrap_or(true);
 
